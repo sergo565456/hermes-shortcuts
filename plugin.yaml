@@ -89,8 +89,12 @@ optional_env:
     prompt: "Public HTTPS URL (optional)"
     password: false
   - name: SHORTCUTS_ALLOWLIST
-    description: "JSON list of shortcuts Hermes may run. Empty means none. Example: [{\"name\":\"Movie Night\",\"id\":\"movie-night\"}]"
+    description: "JSON list of shortcuts Hermes may run. Empty means none. confirm defaults to true. Example: [{\"name\":\"Movie Night\",\"id\":\"movie-night\",\"confirm\":false}]"
     prompt: "Shortcut allowlist JSON (optional)"
+    password: false
+  - name: SHORTCUTS_CONTROL_PLATFORMS
+    description: "Comma-separated platforms that may queue phone shortcuts (default telegram,cli). Direct chats only."
+    prompt: "Control platforms"
     password: false
   - name: SHORTCUTS_ACTION_TTL
     description: "Seconds a queued phone action stays runnable (30-3600, default 900)"
@@ -210,7 +214,12 @@ config_schema:
     type: str
     default: ""
     label: Shortcut allowlist
-    description: "JSON list of shortcuts Hermes may run. Empty means none. Each item is {\"name\":\"Movie Night\",\"id\":\"movie-night\",\"description\":\"Dim the lights\",\"params\":{\"type\":\"object\",\"properties\":{\"scene\":{\"type\":\"string\",\"enum\":[\"dim\",\"off\"]}},\"additionalProperties\":false}}. A YAML list under gateway.platforms.shortcuts.extra.shortcut_allowlist is also accepted."
+    description: "JSON list of shortcuts Hermes may run. Empty means none. confirm defaults to true, so an unattended poll will not run the shortcut; set confirm false only when an automation may run it alone. Each item is {\"name\":\"Movie Night\",\"id\":\"movie-night\",\"confirm\":false,\"description\":\"Dim the lights\",\"params\":{\"type\":\"object\",\"properties\":{\"scene\":{\"type\":\"string\",\"enum\":[\"dim\",\"off\"]}},\"additionalProperties\":false}}. A YAML list under gateway.platforms.shortcuts.extra.shortcut_allowlist is also accepted."
+  control_platforms:
+    type: str
+    default: "telegram,cli"
+    label: Control platforms
+    description: "Platforms that may queue or purge phone shortcuts, comma-separated. Default telegram,cli. Group chats are refused. An explicit empty value allows none."
   action_ttl_sec:
     type: int
     default: 900

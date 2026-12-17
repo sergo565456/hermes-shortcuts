@@ -21,6 +21,7 @@ import math
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 import unicodedata
@@ -66,10 +67,26 @@ class SnapshotError(Exception):
 
 
 def resolve_data_dir(raw: str) -> Path:
+    """Store directory. A home directory or ``/`` gets a ``hermes-shortcuts`` subfolder so we never
+    chmod or fill that root."""
     text = (raw or "").strip()
     if not text:
-        text = str(Path.home() / ".hermes" / "plugin-data" / "hermes-shortcuts")
-    return Path(text).expanduser()
+        return Path.home() / ".hermes" / "plugin-data" / "hermes-shortcuts"
+    path = Path(text).expanduser()
+    try:
+        resolved = path.resolve() if path.exists() else path
+    except OSError:
+        resolved = path
+    home = Path.home()
+    broad = {home, Path("/")}
+    try:
+        broad.add(home.resolve())
+        broad.add(Path("/").resolve())
+    except OSError:
+        pass
+    if path == home or resolved in broad:
+        return path / "hermes-shortcuts"
+    return path
 
 
 def _field(name: Any) -> str:
@@ -263,9 +280,15 @@ def parse_allowlist(raw: Any) -> tuple[list[dict], list[str]]:
         if err:
             problems.append(err)
             continue
+        if "confirm" in item and not isinstance(item.get("confirm"), bool):
+            problems.append("confirm must be a boolean")
+            continue
+        # Default true: an unattended poll must not run the shortcut until the owner opts out.
+        confirm = True if "confirm" not in item else bool(item.get("confirm"))
         names.add(name)
         ids.add(sid)
-        entries.append({"name": name, "id": sid, "description": description, "params": schema, "deep_link": link})
+        entries.append({"name": name, "id": sid, "description": description, "params": schema,
+                        "deep_link": link, "confirm": confirm})
     return entries, problems
 
 
@@ -395,6 +418,12 @@ def redact_strings(value: Any, redact: Optional[Callable[[str], str]], depth: in
     return value
 
 
+def canonical_params(params: Any) -> str:
+    if not isinstance(params, dict):
+        params = {}
+    return json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 def sign_action(token: str, *, action_id: str, name: str, params: dict, expires_at: int) -> str:
     body = json.dumps({"exp": int(expires_at), "id": action_id, "name": name, "params": params},
                       sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -434,6 +463,10 @@ def _iso(ts: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
+def _needs_user(rec: dict) -> bool:
+    return bool(rec.get("confirm", True)) and rec.get("status") in ("queued", "claimed")
+
+
 def public_action(rec: dict) -> dict:
     """Phone-facing view. Includes the signature the callback must echo. Never includes the bearer token."""
     out = {
@@ -442,7 +475,8 @@ def public_action(rec: dict) -> dict:
         "shortcut_id": rec["shortcut_id"],
         "params": rec.get("params") or {},
         "status": rec["status"],
-        "needs_user_action": rec["status"] in ("queued", "claimed"),
+        "confirm": bool(rec.get("confirm", True)),
+        "needs_user_action": _needs_user(rec),
         "ran": rec["status"] == "done",
         "expires_at": int(rec["expires_at"]),
         "sig": rec["sig"],
@@ -466,7 +500,8 @@ def tool_action(rec: dict) -> dict:
         "name": rec["name"],
         "shortcut_id": rec["shortcut_id"],
         "status": status,
-        "needs_user_action": status in ("queued", "claimed"),
+        "confirm": bool(rec.get("confirm", True)),
+        "needs_user_action": _needs_user(rec),
         "expires_at": int(rec["expires_at"]),
         "deep_link": rec.get("deep_link") or "",
         "callback_link": rec.get("callback_link") or "",
@@ -474,43 +509,73 @@ def tool_action(rec: dict) -> dict:
     if rec.get("push"):
         out["push"] = rec["push"]
     if status in ("done", "failed", "expired", "cancelled"):
-        out["output"] = rec.get("output") or ""
+        output = rec.get("output") or ""
+        out["output"] = A.fence_untrusted(output, source="shortcut result") if output else ""
         if rec.get("error"):
-            out["error"] = rec["error"]
+            out["error"] = A.fence_untrusted(str(rec["error"]), source="shortcut result")
     if status in ("failed", "expired", "cancelled"):
         out["ok"] = False
     return out
 
 
 def _ensure_dir(path: Path) -> None:
+    """Create ``path`` as 0700. A directory that already existed keeps its mode, and home or ``/``
+    is never chmodded."""
+    existed = path.exists()
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink():
         raise OSError("data directory is a symlink")
+    if existed:
+        return
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    home = Path.home()
+    try:
+        broad = {home.resolve(), Path("/").resolve()}
+    except OSError:
+        broad = {home, Path("/")}
+    if resolved in broad:
+        raise OSError("refusing to chmod a home or root directory")
     os.chmod(path, 0o700)
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
 def _atomic_json(path: Path, payload: dict) -> None:
-    """Write JSON as mode 0600. A symlink at ``path`` or its temp file is refused."""
+    """Write JSON as mode 0600. A symlink at ``path`` is refused. A failed write deletes its temp file."""
     _ensure_dir(path.parent)
     if path.is_symlink():
         raise OSError("refusing to write through a symlink")
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp, flags, 0o600)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, data)
+        _write_all(fd, data)
         os.fsync(fd)
-    finally:
         os.close(fd)
-    try:
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        fd = -1
+        os.replace(tmp_name, path)
+        tmp_name = ""
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
         raise
     try:
         os.chmod(path, 0o600)
@@ -596,10 +661,6 @@ class ActionQueue:
                 if not isinstance(idempotency_key, str) or not _KEY_RE.fullmatch(idempotency_key):
                     return {"ok": False, "error": "invalid idempotency_key"}
                 key = idempotency_key
-                for rec in self._items:
-                    self._expire(rec)
-                    if rec.get("idempotency_key") == key and rec.get("status") in ("queued", "claimed", "done", "failed"):
-                        return {"ok": True, "action": copy.deepcopy(rec), "duplicate": True}
             if not allowlist:
                 return {"ok": False, "error": "no shortcuts are allowlisted"}
             entry = find_shortcut(allowlist, presented)
@@ -613,6 +674,22 @@ class ActionQueue:
             errors = validate_params(entry.get("params"), cleaned)
             if errors:
                 return {"ok": False, "error": "parameters do not match the allowlisted schema", "details": errors[:8]}
+            if key:
+                wanted = canonical_params(cleaned)
+                matched = None
+                conflict = False
+                for rec in self._items:
+                    self._expire(rec)
+                    if rec.get("idempotency_key") != key or rec.get("status") not in ("queued", "claimed", "done", "failed"):
+                        continue
+                    if rec.get("shortcut_id") == entry["id"] and canonical_params(rec.get("params") or {}) == wanted:
+                        matched = rec
+                    else:
+                        conflict = True
+                if matched is not None:
+                    return {"ok": True, "action": copy.deepcopy(matched), "duplicate": True}
+                if conflict:
+                    return {"ok": False, "error": "idempotency_key does not match the earlier action"}
             active = [r for r in self._items if r.get("status") in ("queued", "claimed")]
             if len(active) >= MAX_QUEUED:
                 return {"ok": False, "error": "too many phone actions are already waiting"}
@@ -627,7 +704,7 @@ class ActionQueue:
                 "id": action_id, "name": entry["name"], "shortcut_id": entry["id"], "params": cleaned,
                 "created_at": now, "expires_at": expires, "sig": sig, "status": "queued", "ok": None,
                 "output": "", "error": "", "deep_link": deep, "callback_link": callback,
-                "idempotency_key": key, "push": "",
+                "idempotency_key": key, "push": "", "confirm": bool(entry.get("confirm", True)),
             }
             self._items.append(rec)
             try:
@@ -649,7 +726,10 @@ class ActionQueue:
                 self._save()
             return copy.deepcopy(rec)
 
-    def pending(self, *, claim: bool, accept: Optional[Callable[[dict], bool]] = None) -> list[dict]:
+    def pending(self, *, claim: bool, accept: Optional[Callable[[dict], bool]] = None,
+                include_confirm: bool = False) -> list[dict]:
+        """Queued actions. The default omits entries that require a person to confirm (``confirm``
+        true). ``include_confirm`` returns only those, for a shortcut the user runs on purpose."""
         with self._lock:
             out = []
             changed = False
@@ -657,6 +737,8 @@ class ActionQueue:
                 if self._expire(rec):
                     changed = True
                 if rec.get("status") not in ("queued", "claimed"):
+                    continue
+                if bool(rec.get("confirm", True)) != bool(include_confirm):
                     continue
                 if accept is not None and not accept(rec):
                     rec["status"] = "cancelled"
@@ -674,7 +756,7 @@ class ActionQueue:
                 self._save()
             return out
 
-    def complete(self, body: Any, *, redact: Optional[Callable[[str], str]] = None) -> dict:
+    def complete(self, body: Any, *, redact: Optional[Callable[[str], str]] = None, token: str = "") -> dict:
         if not isinstance(body, dict):
             return {"ok": False, "status": 400, "error": "JSON body must be an object"}
         action_id = body.get("id")
@@ -688,7 +770,10 @@ class ActionQueue:
             if rec is None:
                 return {"ok": False, "status": 404, "error": "unknown action"}
             try:
-                sig_ok = hmac.compare_digest(str(rec.get("sig") or ""), sig)
+                expected = sign_action(token or "", action_id=str(rec.get("id") or ""), name=str(rec.get("name") or ""),
+                                       params=rec.get("params") if isinstance(rec.get("params"), dict) else {},
+                                       expires_at=int(rec.get("expires_at") or 0))
+                sig_ok = hmac.compare_digest(expected, sig)
             except (TypeError, ValueError):
                 sig_ok = False
             if not sig_ok:
@@ -882,19 +967,33 @@ def _public_item(item: Optional[dict]) -> Optional[dict]:
     return {"received_at": _iso(float(item["received_at"])), "captured_at": captured[:40], "data": data}
 
 
+def _fenced_item(kind: str, item: Optional[dict]) -> Optional[dict]:
+    pub = _public_item(item)
+    if pub is None:
+        return None
+    raw = json.dumps(pub.get("data") or {}, ensure_ascii=False, sort_keys=True)
+    pub["data"] = A.fence_untrusted(raw, source=f"{kind} snapshot")
+    return pub
+
+
 def read_payload(kind: str, enabled: bool, items: list[dict], *, history: bool) -> dict:
     if not enabled:
         return {"ok": True, "enabled": False, "kind": kind, "latest": None, "count": 0,
                 "summary": f"{kind} ingest is off"}
     latest = items[-1] if items else None
+    summary = summarize(kind, latest)
+    if latest is not None:
+        summary = A.fence_untrusted(summary, source=f"{kind} summary")
     body: dict[str, Any] = {
-        "ok": True, "enabled": True, "kind": kind, "latest": _public_item(latest),
-        "summary": summarize(kind, latest), "count": len(items),
+        "ok": True, "enabled": True, "kind": kind, "latest": _fenced_item(kind, latest),
+        "summary": summary, "count": len(items),
     }
     if history:
-        body["history"] = [_public_item(it) for it in items[-5:]]
+        body["history"] = [_fenced_item(kind, it) for it in items[-5:]]
     if len(json.dumps(body, ensure_ascii=False)) > 8000 and latest is not None:
-        body["latest"] = {"received_at": _iso(float(latest["received_at"])), "truncated": True}
+        body["latest"] = {"received_at": _iso(float(latest["received_at"])),
+                          "data": A.fence_untrusted("(truncated)", source=f"{kind} snapshot")}
+        body["summary"] = A.fence_untrusted(summarize(kind, latest), source=f"{kind} summary")
         body.pop("history", None)
     return body
 
@@ -940,22 +1039,60 @@ class SnapshotStore:
             now = self.clock()
             loaded = self._load(kind)
             fresh = self._fresh(loaded, now)
-            if len(fresh) != len(loaded):
-                try:
-                    _atomic_json(self._path(kind), {"v": 1, "items": fresh})
-                except OSError:
-                    logger.warning("[shortcuts] could not sweep %s snapshots", kind)
+            path = self._path(kind)
+            try:
+                if not fresh:
+                    if path.exists():
+                        self._unlink_file(path)
+                elif len(fresh) != len(loaded):
+                    _atomic_json(path, {"v": 1, "items": fresh})
+            except OSError:
+                logger.warning("[shortcuts] could not sweep %s snapshots", kind)
             return copy.deepcopy(fresh)
+
+    def _unlink_file(self, path: Path) -> None:
+        if path.is_symlink():
+            raise OSError("refusing to delete a symlink")
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+
+    def _unlink_temps(self, path: Path) -> None:
+        parent = path.parent
+        if not parent.is_dir() or parent.is_symlink():
+            return
+        prefix = f".{path.name}."
+        for child in parent.iterdir():
+            if not child.name.startswith(prefix) or child.is_symlink() or not child.is_file():
+                continue
+            try:
+                child.unlink()
+            except OSError:
+                logger.warning("[shortcuts] could not remove a snapshot temp file")
+
+    def sweep_expired(self) -> None:
+        """Drop expired snapshots for every kind and remove crash leftovers. Safe when ingest is off."""
+        with self._lock:
+            if not self.dir.is_dir() or self.dir.is_symlink():
+                return
+            now = self.clock()
+            for kind in KINDS:
+                path = self._path(kind)
+                loaded = self._load(kind)
+                fresh = self._fresh(loaded, now)
+                if not fresh:
+                    if path.exists():
+                        self._unlink_file(path)
+                elif len(fresh) != len(loaded):
+                    _atomic_json(path, {"v": 1, "items": fresh})
+                self._unlink_temps(path)
 
     def purge(self, kind: str) -> None:
         with self._lock:
             path = self._path(kind)
-            if path.is_symlink():
-                raise OSError("refusing to delete a symlink")
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                return
+            self._unlink_file(path)
+            self._unlink_temps(path)
 
 
 def _schema(name: str, description: str, properties: dict, required: list[str]) -> dict:

@@ -183,7 +183,8 @@ All values are read through `agent.secret_scope.get_secret` when they live in th
 | `SHORTCUTS_TOOL_PROFILE` | `safe` | `safe`: each action gets only the toolsets it needs (no terminal/file/code/browser). `full`: the platform's normal toolset |
 | `SHORTCUTS_PUBLIC_URL` | — | Public HTTPS base URL that `hermes shortcuts pair` puts in the QR. Required unless you pass `--url`. Nothing is discovered automatically |
 | `SHORTCUTS_CLIENT_IP_HEADER` | — | e.g. `CF-Connecting-IP` behind your HTTPS tunnel; only honoured from a loopback peer, only for the lockout |
-| `SHORTCUTS_ALLOWLIST` | empty | JSON list of shortcuts Hermes may run. Empty means none. A YAML list in `gateway.platforms.shortcuts.extra.shortcut_allowlist` works too |
+| `SHORTCUTS_ALLOWLIST` | empty | JSON list of shortcuts Hermes may run. Empty means none. `confirm` defaults to true. A YAML list in `gateway.platforms.shortcuts.extra.shortcut_allowlist` works too |
+| `SHORTCUTS_CONTROL_PLATFORMS` | `telegram,cli` | Platforms that may queue or purge shortcuts. Direct chats only. Group chats are refused |
 | `SHORTCUTS_ACTION_TTL` | `900` | Seconds a queued phone action stays runnable (30–3600) |
 | `SHORTCUTS_PUSH_TARGET` | empty | Platform that receives the tap-to-run notification (`push` for Hermes Mobile, or `telegram`). Empty disables it |
 | `SHORTCUTS_PUSH_URL` | empty | Optional HTTPS webhook for that notification. Loopback `http` is allowed. The shortcuts token is never sent |
@@ -216,10 +217,10 @@ keys `ask`, `event`, `remember`, `remind`, `_shared`; values are Hermes toolset 
 | `summarize`, `auto`, `post`, `receipt`, `whiteboard`, `document` | `web`, `vision` |
 | `remember` | `web`, `vision`, `memory` |
 | `remind` | `web`, `vision`, `cronjob` |
-| `ask` (Siri) | `web`, `vision`, `cronjob`, `todo`, `phone_bridge` (snapshot reads only) |
-| events | `cronjob`, `todo`, `phone_bridge` (snapshot reads only) |
+| `ask` (Siri) | `web`, `vision`, `cronjob`, `todo` |
+| events | `cronjob`, `todo`, `phone_bridge_read` |
 
-`phone_bridge` on an ask or event turn can read snapshots you uploaded. `shortcuts_list`, `shortcuts_run`, `shortcuts_result`, and `shortcuts_purge` are refused on every phone-originated turn, including `SHORTCUTS_TOOL_PROFILE=full`, so a shared page cannot queue a shortcut. Those tools are for Telegram, the CLI, and other non-phone sessions.
+Ask turns do not get phone snapshots. They already have web tools, and a page in the question could otherwise read health or location data and send it out through `web_extract`. Event turns have no web tools, so they may read snapshots. `phone_bridge_read` is that read toolset. `phone_bridge_control` (`shortcuts_list`, `shortcuts_run`, `shortcuts_result`, `shortcuts_purge`) is separate and is not on any phone-originated turn, including `SHORTCUTS_TOOL_PROFILE=full`. The old name `phone_bridge` is a read-only alias. Control tools run only on `SHORTCUTS_CONTROL_PLATFORMS` (default `telegram` and `cli`) and only in a direct chat.
 
 Every list also carries `no_mcp`, so your globally enabled MCP servers are **not** added to shortcuts turns.
 On top of that, a `pre_tool_call` hook (active only in shortcuts sessions, fail-closed) blocks any tool outside the
@@ -299,6 +300,7 @@ gateway:
         shortcut_allowlist:
           - name: "Movie Night"
             id: movie-night
+            confirm: false
             description: "Dim the lights and set Focus"
             params:
               type: object
@@ -315,6 +317,8 @@ gateway:
 ```
 
 The same JSON works in `SHORTCUTS_ALLOWLIST`. Names are case-sensitive. Ids are lowercase (`movie-night` is the default slug). Omit `params` and the shortcut accepts none. `additionalProperties` defaults to false, so a field you did not list is rejected. A `deep_link` override, if you set one, may only use the `shortcuts`, `workflow`, `tasker`, or `macrodroid` scheme and must not carry a token.
+
+`confirm` defaults to **true**. An unattended poll of `GET /v1/pending` does not receive that action, and the row's `needs_user_action` is true. The push deep link is how you run it: you tap. A shortcut you start yourself can fetch those rows with `GET /v1/pending?confirmed=1`. Set `confirm: false` only for a shortcut an automation may run with nobody tapping. `shortcuts_run`, `shortcuts_result`, and `shortcuts_purge` are allowed from a direct chat on `SHORTCUTS_CONTROL_PLATFORMS` (default Telegram and the CLI). A group, a webhook, or another platform is refused. After a phone-read tool or `shortcuts_result` in the same model step, `shortcuts_run`, `shortcuts_purge`, and the web tools are paused until the next model step. Snapshot text and shortcut output come back inside a `SHARED_CONTENT` fence. Treat that text as data.
 
 From Telegram or the CLI the tools are:
 
@@ -337,7 +341,7 @@ A phone-originated turn (Siri, Share Sheet, photo, event) can read snapshots on 
 {"ok": true, "actions": [{"id": "…", "name": "Movie Night", "shortcut_id": "movie-night", "params": {"scene": "dim"}, "sig": "…", "status": "queued", "needs_user_action": true, "deep_link": "shortcuts://run-shortcut?name=Movie%20Night&input=text&text=…", "callback_link": "shortcuts://run-shortcut?name=Hermes%20Run%20Action&…", "expires_at": 1700000000}]}
 ```
 
-`deep_link` opens that shortcut with the action JSON as its input. `callback_link` opens a dispatcher you install once (below), which runs the named shortcut and posts the result. Neither link contains the bearer token. `GET /v1/pending?claim=1` marks returned rows claimed so a second poller can see they are in progress; they stay until a result, a purge, or the TTL. `POST /v1/result` with the same `id` and `sig` records `output`. The first report wins.
+`deep_link` opens that shortcut with the action JSON as its input. `callback_link` opens a dispatcher you install once (below), which runs the named shortcut and posts the result. Neither link contains the bearer token. `GET /v1/pending` returns actions with `confirm: false`. `GET /v1/pending?confirmed=1` returns actions that still need you. `claim=1` marks the rows that response returned. They stay until a result, a purge, or the TTL. `POST /v1/result` must echo `id` and `sig`. The signature is checked against the current `SHORTCUTS_TOKEN`, so rotating the token invalidates actions that are still waiting. The first report wins. An `idempotency_key` matches only the same shortcut and the same parameters.
 
 Poll and ingest requests use their own rate limit (the same number as `SHORTCUTS_RATE_LIMIT`, counted separately from `/v1/ask`), so a poll does not eat the agent-turn budget. A poll every few minutes is enough. iOS cannot run a background poll every few seconds; use an automation you already trust, and use push when the action is time-sensitive.
 
@@ -346,7 +350,7 @@ Poll and ingest requests use their own rate limit (the same number as `SHORTCUTS
 Shortcuts → **Automation** → **+** → something you already run (a time of day, charger, Focus, arrive home) → **Run Immediately**. Add the [config block](#1-ask-hermes-siri-voice), then:
 
 1. **Get Contents of URL**. URL: `HermesURL` + `/v1/pending?claim=1`. Method **GET**. Header `Authorization` = `Bearer ` + `HermesToken`.
-2. **Get Dictionary Value** `actions` from the result.
+2. **Get Dictionary Value** `actions` from the result. Skip any item whose `needs_user_action` is true. The default URL already omits those; `?confirmed=1` is only for a shortcut you run by hand.
 3. **Repeat with Each**. Inside the repeat, **Get Dictionary Value** `name`, `id`, and `sig`.
 4. **Run Shortcut** named `name` (the allowlisted one). If that shortcut returns text, keep it.
 5. **Get Contents of URL**. URL: `HermesURL` + `/v1/result`. Method **POST**, same `Authorization` header. Request Body **JSON**: `id`, `sig`, `ok` = true, `output` = the shortcut result (or a short "done").
@@ -383,7 +387,9 @@ Turn the flag on, restart the gateway, then post JSON. Field names are letters, 
 
 **Location** (`SHORTCUTS_LOCATION_INGEST=true`, `POST /v1/location_report`). **Get Current Location**, then post `{"latitude": …, "longitude": …, "accuracy_m": …, "place": "Home"}`. Latitude must be −90…90 and longitude −180…180. Leave this off unless you want those coordinates on the Hermes machine. They are not forwarded to Telegram by themselves; Hermes sees them only when a read tool runs.
 
-Siri can ask "how did I sleep?" (`shortcuts_read_health` is on ask turns). A morning `alarm_off` event can call `shortcuts_phone_summary`. If ingest is off, the tool says so and the reply should not invent the numbers. You can replace the built-in event prompt under `gateway.platforms.shortcuts.extra.events`.
+A morning `alarm_off` event can call `shortcuts_phone_summary`. Ask Hermes (Siri) cannot: that turn has web tools, so it does not receive phone snapshots. Ask from Telegram or the CLI, where you can read the fenced snapshot and where shortcut runs are allowed in a direct chat. If ingest is off, the tool says so and the reply should not invent the numbers. You can replace the built-in event prompt under `gateway.platforms.shortcuts.extra.events`.
+
+Snapshots are swept when the gateway starts and about once a minute after that. Expired rows are deleted from disk, including when you never read them again. Turning an ingest flag off deletes that kind's file on the next sweep. `purge` also removes leftover temp files. A directory the plugin creates is mode `0700`. An existing directory, including your home directory, is not chmodded; pointing `SHORTCUTS_DATA_DIR` at your home directory stores files in a `hermes-shortcuts` subfolder. Files are mode `0600`.
 
 **Purge.** `POST /v1/purge` with `{"kind":"all"}` (or `health`, `calendar`, `location`, `actions`), or ask Hermes to call `shortcuts_purge` with `confirm` set to `purge`.
 
@@ -635,17 +641,24 @@ Allowlisted actions and snapshot uploads for Tasker and MacroDroid are in [Phone
   set one. Redirects are not followed. The shortcuts bearer token is not included.
 * **Phone actions (v0.3):** Hermes can queue only shortcuts on the allowlist, and only with parameters that match that
   entry's schema. The name that runs is the name you configured, not a string the model invented. Each action has a
-  random id and an HMAC the phone must echo to `/v1/result`; the bearer token is still required on that call. Queued
-  actions expire (default 15 minutes) and the queue is capped. A turn that started from the phone cannot call
-  `shortcuts_run`, `shortcuts_list`, `shortcuts_result`, or `shortcuts_purge`, including when `SHORTCUTS_TOOL_PROFILE=full`.
-  Ask and event turns may read snapshots. Share Sheet and photo turns may not, in the safe profile.
+  random id and an HMAC over the current `SHORTCUTS_TOKEN`; rotating the token invalidates actions that are still
+  waiting. The bearer token is still required on `/v1/result`. Queued actions expire (default 15 minutes) and the queue
+  is capped. `confirm` defaults to true: `GET /v1/pending` hides those rows, and `needs_user_action` is true, so an
+  unattended automation skips them. Set `confirm: false` only when a poll may run the shortcut alone. Control tools
+  (`shortcuts_list`, `shortcuts_run`, `shortcuts_result`, `shortcuts_purge`) run only in a direct chat on
+  `SHORTCUTS_CONTROL_PLATFORMS` (default `telegram,cli`). A phone-originated turn cannot call them, including when
+  `SHORTCUTS_TOOL_PROFILE=full`. In the safe profile only event turns can read snapshots. Ask turns keep web tools and
+  do not get phone reads. After a phone read or a shortcut result in the same model step, web tools and `shortcuts_run`
+  are paused. Shortcut output and snapshot text are wrapped as untrusted `SHARED_CONTENT`.
 * **Phone snapshots (v0.3):** health, calendar, and location uploads are off until you set the matching flag. They are
-  stored under `SHORTCUTS_DATA_DIR` (default `~/.hermes/plugin-data/hermes-shortcuts`, directory `0700`, files `0600`),
-  kept for `SHORTCUTS_SNAPSHOT_TTL_HOURS` (default 24, max 168) and at most `SHORTCUTS_SNAPSHOT_MAX_ITEMS` per kind.
-  Strings are passed through the same redaction as other replies. The plugin does not forward a snapshot to Telegram
-  by itself. `POST /v1/purge`, or `shortcuts_purge` with `confirm` equal to `purge`, deletes them. Location is the
-  sensitive one: leave `SHORTCUTS_LOCATION_INGEST` off unless you want coordinates on this machine, where a later
-  Telegram or CLI turn can read them with a tool.
+  stored under `SHORTCUTS_DATA_DIR` (default `~/.hermes/plugin-data/hermes-shortcuts`). A directory the plugin creates
+  is mode `0700`; an existing directory is left alone, and a home or `/` path is stored in a `hermes-shortcuts`
+  subfolder. Files are mode `0600`. Rows are kept for `SHORTCUTS_SNAPSHOT_TTL_HOURS` (default 24, max 168) and at most
+  `SHORTCUTS_SNAPSHOT_MAX_ITEMS` per kind. The gateway deletes expired rows on startup and about once a minute, and it
+  deletes a kind's file when that ingest is off. Strings are passed through the same redaction as other replies. The
+  plugin does not forward a snapshot to Telegram by itself. `POST /v1/purge`, or `shortcuts_purge` with `confirm` equal
+  to `purge`, deletes them, including temp files. Location is the sensitive one: leave `SHORTCUTS_LOCATION_INGEST` off
+  unless you want coordinates on this machine, where a later direct Telegram or CLI turn can read them with a tool.
 * **Credentials** are read only through `agent.secret_scope.get_secret`. The plugin never reads `.env` or credential files.
 * **Pairing CLI:** `hermes shortcuts pair` (registered with `register_cli_command`) prints the URL and a QR code that
   contains the token. It never logs the token and prints it as text only with `--show-token`. `--png` files are written
