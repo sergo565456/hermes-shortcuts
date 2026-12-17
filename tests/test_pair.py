@@ -34,6 +34,8 @@ def test_payload_refuses_weak_token_without_echoing_it(bad):
     ("https://abc.trycloudflare.com/", "https://abc.trycloudflare.com"),
     ("abc.trycloudflare.com", "https://abc.trycloudflare.com"),
     ("https://Host.Example.com:8443/hermes/v1/ask", "https://host.example.com:8443/hermes"),
+    ("https://h.example/v1/health_upload", "https://h.example"),
+    ("https://h.example/base/v1/pending", "https://h.example/base"),
     ("http://100.101.102.103:8645", "http://100.101.102.103:8645"),
     ("http://box.tail1234.ts.net", "http://box.tail1234.ts.net"),
 ])

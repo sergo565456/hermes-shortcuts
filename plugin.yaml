@@ -1,16 +1,18 @@
 name: hermes-shortcuts
 label: Hermes Shortcuts
 kind: platform
-version: 0.2.0
+version: 0.3.0
 description: >
   Token-authenticated HTTP entry for iOS Shortcuts / Android HTTP Shortcuts:
   Share Sheet (links, text, PDFs, screenshots, photos) with action presets,
   "Hey Siri, ask Hermes" with a synchronous spoken reply, photo-as-task and
-  optional event triggers. `hermes shortcuts pair` prints a QR code that pairs the
-  iPhone "Hermes Setup" shortcut in one scan. Replies come back in the HTTP response and are
-  forwarded to your Telegram (or other) home channel (Siri questions only when you say
-  "save the answer" or the request times out). Off until SHORTCUTS_TOKEN
-  is set and the plugin is enabled; listens on 127.0.0.1:8645 by default.
+  optional event triggers. v0.3 adds a phone bridge on the same token: Hermes can
+  enqueue user-allowlisted shortcuts (poll/callback or an optional push deep link)
+  and read opt-in health, calendar, and location snapshots. `hermes shortcuts pair`
+  prints a QR code that pairs the iPhone "Hermes Setup" shortcut in one scan.
+  Replies come back in the HTTP response and are forwarded to your Telegram (or other)
+  home channel (Siri questions only when you say "save the answer" or the request times out).
+  Off until SHORTCUTS_TOKEN is set and the plugin is enabled; listens on 127.0.0.1:8645 by default.
 requires_hermes: ">=0.23.1"
 author: "sergo565456"
 platforms:
@@ -19,6 +21,15 @@ platforms:
 provides_hooks:
   - pre_tool_call
   - pre_llm_call
+provides_tools:
+  - shortcuts_list
+  - shortcuts_run
+  - shortcuts_result
+  - shortcuts_read_health
+  - shortcuts_read_calendar
+  - shortcuts_read_location
+  - shortcuts_phone_summary
+  - shortcuts_purge
 requires_env:
   - name: SHORTCUTS_TOKEN
     description: "Bearer token your phone sends; 32+ random chars, placeholders refused (generate: openssl rand -hex 32)"
@@ -76,6 +87,50 @@ optional_env:
   - name: SHORTCUTS_PUBLIC_URL
     description: "Public HTTPS base URL for `hermes shortcuts pair`. Required for pairing unless you pass --url. No tunnel is discovered automatically."
     prompt: "Public HTTPS URL (optional)"
+    password: false
+  - name: SHORTCUTS_ALLOWLIST
+    description: "JSON list of shortcuts Hermes may run. Empty means none. Example: [{\"name\":\"Movie Night\",\"id\":\"movie-night\"}]"
+    prompt: "Shortcut allowlist JSON (optional)"
+    password: false
+  - name: SHORTCUTS_ACTION_TTL
+    description: "Seconds a queued phone action stays runnable (30-3600, default 900)"
+    prompt: "Action TTL seconds"
+    password: false
+  - name: SHORTCUTS_PUSH_TARGET
+    description: "Platform that receives a tap-to-run notification (push for Hermes Mobile, or telegram). Empty disables it."
+    prompt: "Push target platform (optional)"
+    password: false
+  - name: SHORTCUTS_PUSH_URL
+    description: "Optional HTTPS webhook for the tap-to-run notification. Loopback http is allowed. The shortcuts token is never sent."
+    prompt: "Push webhook URL (optional)"
+    password: false
+  - name: SHORTCUTS_PUSH_BEARER
+    description: "Optional bearer token for SHORTCUTS_PUSH_URL. Not the shortcuts token."
+    prompt: "Push webhook bearer (optional)"
+    password: true
+  - name: SHORTCUTS_HEALTH_INGEST
+    description: "Accept health snapshots from the phone (true/false, default false)"
+    prompt: "Enable health ingest? (true/false)"
+    password: false
+  - name: SHORTCUTS_CALENDAR_INGEST
+    description: "Accept calendar snapshots from the phone (true/false, default false)"
+    prompt: "Enable calendar ingest? (true/false)"
+    password: false
+  - name: SHORTCUTS_LOCATION_INGEST
+    description: "Accept location snapshots from the phone (true/false, default false)"
+    prompt: "Enable location ingest? (true/false)"
+    password: false
+  - name: SHORTCUTS_SNAPSHOT_TTL_HOURS
+    description: "How long phone snapshots are kept, in hours (1-168, default 24)"
+    prompt: "Snapshot TTL hours"
+    password: false
+  - name: SHORTCUTS_SNAPSHOT_MAX_ITEMS
+    description: "Max stored snapshots per kind (1-100, default 20)"
+    prompt: "Max snapshots per kind"
+    password: false
+  - name: SHORTCUTS_DATA_DIR
+    description: "Directory for the action queue and snapshots. Default: ~/.hermes/plugin-data/hermes-shortcuts"
+    prompt: "Phone data directory (optional)"
     password: false
 
 # Settings form for `hermes plugins config hermes-shortcuts` and the Desktop Plugins page.
@@ -151,3 +206,58 @@ config_schema:
     default: ""
     label: Public URL
     description: "HTTPS base URL that `hermes shortcuts pair` puts in the QR code. Required for pairing unless you pass --url."
+  shortcut_allowlist:
+    type: str
+    default: ""
+    label: Shortcut allowlist
+    description: "JSON list of shortcuts Hermes may run. Empty means none. Each item is {\"name\":\"Movie Night\",\"id\":\"movie-night\",\"description\":\"Dim the lights\",\"params\":{\"type\":\"object\",\"properties\":{\"scene\":{\"type\":\"string\",\"enum\":[\"dim\",\"off\"]}},\"additionalProperties\":false}}. A YAML list under gateway.platforms.shortcuts.extra.shortcut_allowlist is also accepted."
+  action_ttl_sec:
+    type: int
+    default: 900
+    label: Action TTL
+    description: "Seconds a queued phone action stays runnable (30-3600)."
+  push_target:
+    type: str
+    default: ""
+    label: Push target
+    description: "Platform that receives a tap-to-run notification, for example push (Hermes Mobile deliver:push) or telegram. Empty disables push."
+  push_url:
+    type: str
+    default: ""
+    label: Push webhook URL
+    description: "Optional HTTPS webhook for the tap-to-run notification. Loopback http is allowed. The shortcuts token is never sent."
+  push_bearer:
+    type: secret
+    env: SHORTCUTS_PUSH_BEARER
+    label: Push webhook bearer
+    description: "Optional bearer for the push webhook. Stored in .env. This is not the shortcuts token, and it is sent only to the webhook."
+  health_ingest:
+    type: bool
+    default: false
+    label: Health ingest
+    description: "Accept POST /v1/health_upload snapshots. Off until you enable it."
+  calendar_ingest:
+    type: bool
+    default: false
+    label: Calendar ingest
+    description: "Accept POST /v1/calendar_upload snapshots. Off until you enable it."
+  location_ingest:
+    type: bool
+    default: false
+    label: Location ingest
+    description: "Accept POST /v1/location_report snapshots. Off until you enable it."
+  snapshot_ttl_hours:
+    type: int
+    default: 24
+    label: Snapshot TTL
+    description: "How long phone snapshots are kept, in hours (1-168)."
+  snapshot_max_items:
+    type: int
+    default: 20
+    label: Max snapshots
+    description: "Maximum stored snapshots per kind (1-100)."
+  data_dir:
+    type: str
+    default: ""
+    label: Phone data directory
+    description: "Where the action queue and snapshots are stored. Empty uses ~/.hermes/plugin-data/hermes-shortcuts (directory 0700, files 0600)."

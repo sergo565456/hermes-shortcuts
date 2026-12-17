@@ -1,6 +1,6 @@
 # hermes-shortcuts
 
-**Share to Hermes, ask Hermes with Siri, and photograph a task, all from iOS Shortcuts or Android HTTP Shortcuts.**
+**Share to Hermes, ask Hermes with Siri, and photograph a task, all from iOS Shortcuts or Android HTTP Shortcuts.** Version 0.3 also lets Hermes run a shortcut you have allowlisted, and read health, calendar, and location snapshots you choose to upload.
 
 `hermes-shortcuts` is a Hermes Agent gateway platform plugin. It adds one small, token-protected HTTP
 endpoint that your phone can call:
@@ -10,7 +10,9 @@ endpoint that your phone can call:
 | **Share Sheet**: Share → *Hermes* on a link, article, YouTube video, text, PDF or screenshot, then pick **Summarize / Remember / Remind / Post / Auto** | Runs a normal agent turn with that action preset (web tools, memory, cron, vision) | Shown in Shortcuts **and** sent to your Telegram home channel |
 | **"Hey Siri, Ask Hermes"**: dictate a question | Answers it | Siri **speaks** the reply (synchronous). Say *"save the answer"* (in English or Russian) to also get it in Telegram. If it takes longer than the timeout, Siri says "working on it" and the answer goes to Telegram |
 | **Photo as task**: snap a receipt, whiteboard or document | Extracts the expense line, transcribes it and makes a checklist, or digitizes the document | Shortcuts + Telegram |
-| **Event triggers** (Shortcuts Automations): *Arrive home*, *Alarm stopped*, *Charger connected*… | Runs the prompt you mapped to that event (morning briefing, evening recap…) | Telegram |
+| **Event triggers** (Shortcuts Automations): *Arrive home*, *Alarm stopped*, *Charger connected*… | Runs the prompt you mapped to that event (morning briefing, evening recap…). If you opted in, the briefing can read a phone snapshot | Telegram |
+| **Allowlisted phone action** (from Telegram, the CLI, or another channel): "dim the lights" | Queues that shortcut only if you listed it. Your phone polls, or you tap a deep link | The phone runs it; Hermes reads the result |
+| **Health / calendar / location upload** (a shortcut you run) | Stores the JSON you sent, for a limited time, and only if that ingest is on | Hermes, when you ask or a briefing runs |
 
 ## Quick start (iPhone, 3 steps)
 
@@ -26,6 +28,17 @@ endpoint that your phone can call:
    from any app). *Hermes Photo* (recipe below) is optional.
 
 Then say *"Hey Siri, Ask Hermes"*, or share a link and choose **Hermes**.
+
+### What's new in 0.3.0
+
+v0.2 is unchanged: `/v1/ask`, `/v1/share`, `/v1/event`, and `/health` behave as before, and a config that only sets `SHORTCUTS_TOKEN` still only does that.
+
+v0.3 adds a phone bridge on the same listener and the same bearer token:
+
+* **Hermes → phone.** From Telegram or the CLI, Hermes can queue a shortcut whose name or id is on your allowlist. The phone polls `GET /v1/pending` and posts the outcome to `POST /v1/result`. Optionally, a push notification carries a `shortcuts://run-shortcut?name=…` link you tap once. Hermes cannot run a shortcut that is not on the list, and a turn that started on the phone cannot queue one.
+* **Phone → Hermes.** Shortcuts or Tasker can upload a health, calendar, or location snapshot. Each kind is **off** until you enable it. Snapshots stay on disk for `SHORTCUTS_SNAPSHOT_TTL_HOURS` (default 24), capped per kind, and you can purge them.
+
+Setup for both is in [Phone bridge](#phone-bridge-v030). Hermes Mobile 1.0 can deliver the tap notification (`SHORTCUTS_PUSH_TARGET=push`) while its own Device Access screen is unavailable.
 
 ## Demo
 
@@ -170,6 +183,17 @@ All values are read through `agent.secret_scope.get_secret` when they live in th
 | `SHORTCUTS_TOOL_PROFILE` | `safe` | `safe`: each action gets only the toolsets it needs (no terminal/file/code/browser). `full`: the platform's normal toolset |
 | `SHORTCUTS_PUBLIC_URL` | — | Public HTTPS base URL that `hermes shortcuts pair` puts in the QR. Required unless you pass `--url`. Nothing is discovered automatically |
 | `SHORTCUTS_CLIENT_IP_HEADER` | — | e.g. `CF-Connecting-IP` behind your HTTPS tunnel; only honoured from a loopback peer, only for the lockout |
+| `SHORTCUTS_ALLOWLIST` | empty | JSON list of shortcuts Hermes may run. Empty means none. A YAML list in `gateway.platforms.shortcuts.extra.shortcut_allowlist` works too |
+| `SHORTCUTS_ACTION_TTL` | `900` | Seconds a queued phone action stays runnable (30–3600) |
+| `SHORTCUTS_PUSH_TARGET` | empty | Platform that receives the tap-to-run notification (`push` for Hermes Mobile, or `telegram`). Empty disables it |
+| `SHORTCUTS_PUSH_URL` | empty | Optional HTTPS webhook for that notification. Loopback `http` is allowed. The shortcuts token is never sent |
+| `SHORTCUTS_PUSH_BEARER` | empty | Optional bearer for `SHORTCUTS_PUSH_URL` only. Not the shortcuts token |
+| `SHORTCUTS_HEALTH_INGEST` | `false` | Accept `POST /v1/health_upload` |
+| `SHORTCUTS_CALENDAR_INGEST` | `false` | Accept `POST /v1/calendar_upload` |
+| `SHORTCUTS_LOCATION_INGEST` | `false` | Accept `POST /v1/location_report` |
+| `SHORTCUTS_SNAPSHOT_TTL_HOURS` | `24` | How long snapshots are kept (1–168) |
+| `SHORTCUTS_SNAPSHOT_MAX_ITEMS` | `20` | Max snapshots stored per kind (1–100) |
+| `SHORTCUTS_DATA_DIR` | `~/.hermes/plugin-data/hermes-shortcuts` | Action queue and snapshots. Directory `0700`, files `0600` |
 
 Custom event prompts (`config.yaml`):
 
@@ -192,8 +216,10 @@ keys `ask`, `event`, `remember`, `remind`, `_shared`; values are Hermes toolset 
 | `summarize`, `auto`, `post`, `receipt`, `whiteboard`, `document` | `web`, `vision` |
 | `remember` | `web`, `vision`, `memory` |
 | `remind` | `web`, `vision`, `cronjob` |
-| `ask` (Siri) | `web`, `vision`, `cronjob`, `todo` |
-| events | `cronjob`, `todo` |
+| `ask` (Siri) | `web`, `vision`, `cronjob`, `todo`, `phone_bridge` (snapshot reads only) |
+| events | `cronjob`, `todo`, `phone_bridge` (snapshot reads only) |
+
+`phone_bridge` on an ask or event turn can read snapshots you uploaded. `shortcuts_list`, `shortcuts_run`, `shortcuts_result`, and `shortcuts_purge` are refused on every phone-originated turn, including `SHORTCUTS_TOOL_PROFILE=full`, so a shared page cannot queue a shortcut. Those tools are for Telegram, the CLI, and other non-phone sessions.
 
 Every list also carries `no_mcp`, so your globally enabled MCP servers are **not** added to shortcuts turns.
 On top of that, a `pre_tool_call` hook (active only in shortcuts sessions, fail-closed) blocks any tool outside the
@@ -222,7 +248,13 @@ Auth: `Authorization: Bearer <token>` (or `X-Hermes-Token: <token>`). Tokens in 
 | `POST /v1/ask` | `text` (JSON, form, or a `text/plain` body) | Plain question. Not forwarded to Telegram unless the question asks to save it (see below), `notify=true` is sent, or it times out |
 | `POST /v1/share` | `action`, `text`, `url`, `file` (multipart, up to 4), `when` (for remind), `note` | Also accepts a raw `image/*` or `application/pdf` body with `?action=` |
 | `POST /v1/event` | `event` | Runs the mapped event prompt |
-| `GET /health` | — | Liveness only (no data) |
+| `GET /health` | — | Liveness only (no data). Unchanged in v0.3 |
+| `GET /v1/pending` | — | Allowlisted actions waiting on the phone. `?claim=1` marks them claimed. Does not start an agent turn |
+| `POST /v1/result` | `id`, `sig`, `ok`, `output`, `error` | Phone callback. First report wins; a retry returns the stored result |
+| `POST /v1/health_upload` | JSON object | Health snapshot. **403** until `SHORTCUTS_HEALTH_INGEST=true` |
+| `POST /v1/calendar_upload` | JSON object | Calendar snapshot. **403** until calendar ingest is on |
+| `POST /v1/location_report` | JSON object | Location snapshot (`latitude`, `longitude`, optional `place`). **403** until location ingest is on |
+| `POST /v1/purge` | `{"kind":"health"\|"calendar"\|"location"\|"actions"\|"all"}` | Delete that store. `actions` cancels the queue |
 
 Common fields: `notify` (`auto`/`true`/`false`; `auto` forwards everything except a plain `ask` without a save command), `sync` (default `true`), `timeout` (seconds), `format=text`
 (returns the bare reply text, which is handy for *Speak Text*).
@@ -236,6 +268,138 @@ Response (JSON):
 Actions: `ask`, `auto` (Hermes decides), `summarize`, `remember` (saves to memory), `remind` (creates a cron
 reminder delivered to Telegram; `when` is free text, default "tomorrow 09:00"), `post` (drafts a post and never
 publishes it), `receipt`, `whiteboard`, `document`.
+
+## Phone bridge (v0.3)
+
+Same bearer token as the rest of the API. These routes do not start an agent turn. Nothing is runnable and nothing is stored until you opt in.
+
+```mermaid
+flowchart LR
+  hermes["Hermes tool shortcuts_run"] --> queue["Signed queue, 15 min TTL"]
+  queue --> poll["Phone polls GET /v1/pending"]
+  push["Optional push deep link"] --> phone["Allowlisted shortcut"]
+  poll --> phone
+  phone --> result["POST /v1/result"]
+  result --> hermes
+  upload["Health, calendar, or location shortcut"] --> store["Local snapshot, TTL"]
+  store --> hermes
+```
+
+### Allowlist
+
+Hermes can run a shortcut only when its **exact name** or its **id** is listed. The default list is empty.
+
+`hermes plugins config hermes-shortcuts`, or `config.yaml`:
+
+```yaml
+gateway:
+  platforms:
+    shortcuts:
+      extra:
+        shortcut_allowlist:
+          - name: "Movie Night"
+            id: movie-night
+            description: "Dim the lights and set Focus"
+            params:
+              type: object
+              additionalProperties: false
+              required: [scene]
+              properties:
+                scene:
+                  type: string
+                  enum: [dim, off]
+        action_ttl_sec: 900
+        health_ingest: true
+        calendar_ingest: true
+        location_ingest: false
+```
+
+The same JSON works in `SHORTCUTS_ALLOWLIST`. Names are case-sensitive. Ids are lowercase (`movie-night` is the default slug). Omit `params` and the shortcut accepts none. `additionalProperties` defaults to false, so a field you did not list is rejected. A `deep_link` override, if you set one, may only use the `shortcuts`, `workflow`, `tasker`, or `macrodroid` scheme and must not carry a token.
+
+From Telegram or the CLI the tools are:
+
+| Tool | What it does |
+|---|---|
+| `shortcuts_list` | The allowlist. Empty means Hermes cannot run anything |
+| `shortcuts_run` | Queue one allowlisted shortcut. `ran` is true only after the phone reports success. `status: queued` means it is still waiting |
+| `shortcuts_result` | Read that action by id. `wait_seconds` (0–30) waits when the call is off the gateway event loop |
+| `shortcuts_read_health` / `shortcuts_read_calendar` / `shortcuts_read_location` | Latest snapshot, or `enabled: false` when that ingest is off |
+| `shortcuts_phone_summary` | One line each, for a morning or evening briefing |
+| `shortcuts_purge` | Delete a store. `confirm` must be the exact string `purge` |
+
+A phone-originated turn (Siri, Share Sheet, photo, event) can read snapshots on ask/event. It cannot list, run, or purge shortcuts.
+
+### Queue, poll, and the result callback
+
+`shortcuts_run` stores an id, an HMAC (`sig`), the canonical shortcut name, and the parameters. Default TTL is 15 minutes (`SHORTCUTS_ACTION_TTL`). The phone sees:
+
+```json
+{"ok": true, "actions": [{"id": "…", "name": "Movie Night", "shortcut_id": "movie-night", "params": {"scene": "dim"}, "sig": "…", "status": "queued", "needs_user_action": true, "deep_link": "shortcuts://run-shortcut?name=Movie%20Night&input=text&text=…", "callback_link": "shortcuts://run-shortcut?name=Hermes%20Run%20Action&…", "expires_at": 1700000000}]}
+```
+
+`deep_link` opens that shortcut with the action JSON as its input. `callback_link` opens a dispatcher you install once (below), which runs the named shortcut and posts the result. Neither link contains the bearer token. `GET /v1/pending?claim=1` marks returned rows claimed so a second poller can see they are in progress; they stay until a result, a purge, or the TTL. `POST /v1/result` with the same `id` and `sig` records `output`. The first report wins.
+
+Poll and ingest requests use their own rate limit (the same number as `SHORTCUTS_RATE_LIMIT`, counted separately from `/v1/ask`), so a poll does not eat the agent-turn budget. A poll every few minutes is enough. iOS cannot run a background poll every few seconds; use an automation you already trust, and use push when the action is time-sensitive.
+
+### iOS: poll from a Personal Automation
+
+Shortcuts → **Automation** → **+** → something you already run (a time of day, charger, Focus, arrive home) → **Run Immediately**. Add the [config block](#1-ask-hermes-siri-voice), then:
+
+1. **Get Contents of URL**. URL: `HermesURL` + `/v1/pending?claim=1`. Method **GET**. Header `Authorization` = `Bearer ` + `HermesToken`.
+2. **Get Dictionary Value** `actions` from the result.
+3. **Repeat with Each**. Inside the repeat, **Get Dictionary Value** `name`, `id`, and `sig`.
+4. **Run Shortcut** named `name` (the allowlisted one). If that shortcut returns text, keep it.
+5. **Get Contents of URL**. URL: `HermesURL` + `/v1/result`. Method **POST**, same `Authorization` header. Request Body **JSON**: `id`, `sig`, `ok` = true, `output` = the shortcut result (or a short "done").
+
+The allowlisted shortcut itself can stay a normal HomeKit or Focus shortcut. The automation around it reports back.
+
+### iOS: tap a deep link
+
+Set `SHORTCUTS_PUSH_TARGET=push` when Hermes Mobile's connector is paired (`deliver: push`). `telegram` sends the same text to your Telegram home channel. `SHORTCUTS_PUSH_URL` is an HTTPS webhook instead; `SHORTCUTS_PUSH_BEARER` is sent only to that URL.
+
+The notification body contains `shortcuts://run-shortcut?name=…&input=text&text=…`. One tap runs that shortcut. For the tap to report back, install **Hermes Run Action** once and use the `callback_link` (the push text uses the direct link; the queue item also has the callback link):
+
+1. New shortcut **Hermes Run Action**. Add the config block.
+2. **Get Dictionary from Input** on **Shortcut Input**.
+3. **Get Dictionary Value** `name`, `id`, and `sig`.
+4. **Run Shortcut** named `name`.
+5. **Get Contents of URL** `POST` `HermesURL` + `/v1/result` with JSON `id`, `sig`, `ok`, and `output`, and the `Authorization` header.
+
+Re-run `hermes gateway restart` after changing the allowlist or the push target.
+
+### iOS: health, calendar, and location
+
+Turn the flag on, restart the gateway, then post JSON. Field names are letters, digits, `_`, and `-`. A snapshot larger than 64 KB is rejected. `captured_at` is optional; retention uses the server's receive time.
+
+**Health** (`SHORTCUTS_HEALTH_INGEST=true`, `POST /v1/health_upload`). Add the config block, then **Find Health Samples** for the types you want (steps, sleep, workouts, heart rate). Build a dictionary, for example:
+
+```json
+{"captured_at": "2026-12-17T07:00:00Z", "steps": 4200, "sleep": {"hours": 7.2}, "workouts": [{"type": "walk", "minutes": 30}], "heart_rate": {"resting": 58}, "water_ml": 500, "meals": [{"name": "breakfast"}]}
+```
+
+**Get Contents of URL**, URL `HermesURL` + `/v1/health_upload`, POST, header `Authorization`, body **JSON** of that dictionary. An empty object is rejected.
+
+**Calendar** (`SHORTCUTS_CALENDAR_INGEST=true`, `POST /v1/calendar_upload`). **Find Calendar Events** for the next day or two. Repeat and append dictionaries with `title`, `start`, `end`, `location`, and `calendar`. Post `{"events": […]}`.
+
+**Location** (`SHORTCUTS_LOCATION_INGEST=true`, `POST /v1/location_report`). **Get Current Location**, then post `{"latitude": …, "longitude": …, "accuracy_m": …, "place": "Home"}`. Latitude must be −90…90 and longitude −180…180. Leave this off unless you want those coordinates on the Hermes machine. They are not forwarded to Telegram by themselves; Hermes sees them only when a read tool runs.
+
+Siri can ask "how did I sleep?" (`shortcuts_read_health` is on ask turns). A morning `alarm_off` event can call `shortcuts_phone_summary`. If ingest is off, the tool says so and the reply should not invent the numbers. You can replace the built-in event prompt under `gateway.platforms.shortcuts.extra.events`.
+
+**Purge.** `POST /v1/purge` with `{"kind":"all"}` (or `health`, `calendar`, `location`, `actions`), or ask Hermes to call `shortcuts_purge` with `confirm` set to `purge`.
+
+### Android (Tasker or MacroDroid)
+
+Use the same token variable as the [HTTP Shortcuts](#android-http-shortcuts-app) setup.
+
+**Tasker**
+
+1. Profile: **Time** or **Notification** (a Hermes Mobile or Telegram notification containing `shortcuts://` will not run Tasker by itself; a time profile, or a notification event you configure, can).
+2. **HTTP Request**. Method GET, URL `https://YOUR-HOST/v1/pending?claim=1`, header `Authorization: Bearer %Token`.
+3. Parse the JSON. For each item, **Perform Task** whose name equals the `name` field (that name must be the allowlisted one).
+4. **HTTP Request** POST `https://YOUR-HOST/v1/result` with JSON `{"id":"…","sig":"…","ok":true,"output":"…"}` and the same header.
+5. Health / calendar / location: a profile that reads those providers and POSTs `/v1/health_upload`, `/v1/calendar_upload`, or `/v1/location_report`. The ingest flag for that kind must be on.
+
+**MacroDroid** is the same shape: an HTTP GET trigger or a scheduled action, a constraint that the actions array is not empty, an action that runs the matching macro, then an HTTP POST of the result. A `deep_link` of `macrodroid://…` or `tasker://…` on an allowlist entry is what a push notification will carry instead of `shortcuts://`, when you set it.
 
 ## iOS Shortcuts recipes
 
@@ -400,6 +564,8 @@ not open your tunnel by itself, and it does not keep your token.
 4. **Voice**: add a *Text input* variable `q` (the keyboard mic does dictation) → POST `/v1/ask?format=text`
    with body `text={{q}}`, and display the response. In Tasker, *HTTP Request* + *Say* gives spoken replies.
 
+Allowlisted actions and snapshot uploads for Tasker and MacroDroid are in [Phone bridge](#phone-bridge-v030).
+
 ## Security and disclosure
 
 **Read this before installing.**
@@ -463,7 +629,23 @@ not open your tunnel by itself, and it does not keep your token.
   URLs its web tools fetch, as on every platform. Replies are forwarded to your home channel unless `notify=false`.
 * **Outbound:** replies go only to your own home channel on `SHORTCUTS_NOTIFY_TARGET` (Telegram by default) through the
   live gateway adapter; anything Hermes delivers to the `shortcuts` home channel (e.g. cron output) is forwarded there
-  too. The plugin makes no other network calls, has no telemetry and no self-update.
+  too. The plugin makes no other network calls, has no telemetry and no self-update, except the optional v0.3 push:
+  when `SHORTCUTS_PUSH_TARGET` is set, that platform's adapter sends the tap-to-run text, and when `SHORTCUTS_PUSH_URL`
+  is set the plugin POSTs the deep link to that URL (public https, or loopback http) with `SHORTCUTS_PUSH_BEARER` if you
+  set one. Redirects are not followed. The shortcuts bearer token is not included.
+* **Phone actions (v0.3):** Hermes can queue only shortcuts on the allowlist, and only with parameters that match that
+  entry's schema. The name that runs is the name you configured, not a string the model invented. Each action has a
+  random id and an HMAC the phone must echo to `/v1/result`; the bearer token is still required on that call. Queued
+  actions expire (default 15 minutes) and the queue is capped. A turn that started from the phone cannot call
+  `shortcuts_run`, `shortcuts_list`, `shortcuts_result`, or `shortcuts_purge`, including when `SHORTCUTS_TOOL_PROFILE=full`.
+  Ask and event turns may read snapshots. Share Sheet and photo turns may not, in the safe profile.
+* **Phone snapshots (v0.3):** health, calendar, and location uploads are off until you set the matching flag. They are
+  stored under `SHORTCUTS_DATA_DIR` (default `~/.hermes/plugin-data/hermes-shortcuts`, directory `0700`, files `0600`),
+  kept for `SHORTCUTS_SNAPSHOT_TTL_HOURS` (default 24, max 168) and at most `SHORTCUTS_SNAPSHOT_MAX_ITEMS` per kind.
+  Strings are passed through the same redaction as other replies. The plugin does not forward a snapshot to Telegram
+  by itself. `POST /v1/purge`, or `shortcuts_purge` with `confirm` equal to `purge`, deletes them. Location is the
+  sensitive one: leave `SHORTCUTS_LOCATION_INGEST` off unless you want coordinates on this machine, where a later
+  Telegram or CLI turn can read them with a tool.
 * **Credentials** are read only through `agent.secret_scope.get_secret`. The plugin never reads `.env` or credential files.
 * **Pairing CLI:** `hermes shortcuts pair` (registered with `register_cli_command`) prints the URL and a QR code that
   contains the token. It never logs the token and prints it as text only with `--show-token`. `--png` files are written
@@ -507,7 +689,8 @@ hermes plugins doctor . --ci
 ```
 
 Layout: `plugin.yaml`, `__init__.py` (exports `register`), `adapter.py` (gateway platform adapter and aiohttp listener),
-`actions.py` (presets, prompt fencing, token and rate-limit helpers), `pair.py` (`hermes shortcuts pair`),
+`actions.py` (presets, prompt fencing, token and rate-limit helpers), `phone.py` (allowlist, action queue, snapshot store),
+`pair.py` (`hermes shortcuts pair`),
 `_qrcodegen.py` (vendored QR generator, MIT), `tests/`, `plugin-catalog/hermes-shortcuts.yaml` (draft catalog entry).
 
 License: MIT
