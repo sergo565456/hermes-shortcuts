@@ -705,6 +705,7 @@ class ActionQueue:
                 "created_at": now, "expires_at": expires, "sig": sig, "status": "queued", "ok": None,
                 "output": "", "error": "", "deep_link": deep, "callback_link": callback,
                 "idempotency_key": key, "push": "", "confirm": bool(entry.get("confirm", True)),
+                "human_claimed": False,
             }
             self._items.append(rec)
             try:
@@ -748,6 +749,8 @@ class ActionQueue:
                     continue
                 if claim and rec.get("status") == "queued":
                     rec["status"] = "claimed"
+                    if include_confirm:
+                        rec["human_claimed"] = True
                     changed = True
                 out.append(copy.deepcopy(rec))
                 if len(out) >= 10:
@@ -786,6 +789,10 @@ class ActionQueue:
                 return {"ok": False, "status": 409, "error": "action was cancelled"}
             if rec.get("status") in ("done", "failed"):
                 return {"ok": True, "status": 200, "duplicate": True, "action": copy.deepcopy(rec)}
+            # confirm:true is a convention the phone automation must honor. The token alone cannot
+            # tell a poller from a person, so an unclaimed action also requires confirmed:true here.
+            if bool(rec.get("confirm", True)) and not rec.get("human_claimed") and body.get("confirmed") is not True:
+                return {"ok": False, "status": 409, "error": "confirmed true is required for this action"}
             output = body.get("output", "")
             if output is None:
                 output = ""
@@ -1058,14 +1065,24 @@ class SnapshotStore:
         except FileNotFoundError:
             return
 
-    def _unlink_temps(self, path: Path) -> None:
+    def _unlink_temps(self, path: Path, *, force: bool = False) -> None:
+        """Remove crash leftovers. A sweep skips a temp file touched in the last minute so it does
+        not delete a write that is still in flight. ``purge`` passes ``force``."""
         parent = path.parent
         if not parent.is_dir() or parent.is_symlink():
             return
         prefix = f".{path.name}."
+        now = time.time()
         for child in parent.iterdir():
             if not child.name.startswith(prefix) or child.is_symlink() or not child.is_file():
                 continue
+            if not force:
+                try:
+                    age = now - child.stat().st_mtime
+                except OSError:
+                    continue
+                if age < 60:
+                    continue
             try:
                 child.unlink()
             except OSError:
@@ -1092,7 +1109,7 @@ class SnapshotStore:
         with self._lock:
             path = self._path(kind)
             self._unlink_file(path)
-            self._unlink_temps(path)
+            self._unlink_temps(path, force=True)
 
 
 def _schema(name: str, description: str, properties: dict, required: list[str]) -> dict:

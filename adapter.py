@@ -86,6 +86,35 @@ def _secret(name: str, default: str = "") -> str:
     return default if val is None else str(val).strip()
 
 
+def _present_secret(name: str):
+    """The env value, or None when the variable is unset. An explicit empty string stays empty."""
+    try:
+        from agent.secret_scope import get_secret
+        val = get_secret(name, None)
+    except Exception:
+        try:
+            from gateway.platforms._shared import get_scoped_secret
+            val = get_scoped_secret(name, None)
+        except Exception:
+            val = None
+    if val is None:
+        return None
+    return str(val).strip()
+
+
+def _control_platform_setting(extra) -> Any:
+    """Unset is None (the default platforms). A configured empty string is explicit."""
+    env = _present_secret("SHORTCUTS_CONTROL_PLATFORMS")
+    if env is not None:
+        return env
+    cfg = _plugin_setting("control_platforms")
+    if cfg is not None:
+        return cfg
+    if isinstance(extra, dict) and "control_platforms" in extra:
+        return extra["control_platforms"]
+    return None
+
+
 def _plugin_setting(key: str) -> Any:
     """``plugins.entries.hermes-shortcuts.settings.<key>`` from ``hermes plugins config``.
 
@@ -335,9 +364,12 @@ class ShortcutsAdapter(BasePlatformAdapter):
         }
         self._push_target = str(_setting(extra, "push_target", "SHORTCUTS_PUSH_TARGET", "") or "").strip().lower()
         self._push_url = str(_setting(extra, "push_url", "SHORTCUTS_PUSH_URL", "") or "").strip()
-        self._control_platforms = set(A.parse_control_platforms(
-            _setting(extra, "control_platforms", "SHORTCUTS_CONTROL_PLATFORMS", "")))
-        self._phone_step: set[str] = set()
+        self._control_platforms = set(A.parse_control_platforms(_control_platform_setting(extra)))
+        self._phone_taint: dict[str, float] = {}
+        self._taint_ttl = 6 * 3600.0
+        self._taint_max = 256
+        self._snapshot_sweep_interval = 60.0
+        self._sweep_task: Optional[asyncio.Task] = None
         self._last_snapshot_sweep = 0.0
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._pending: dict[str, _Pending] = {}
@@ -385,6 +417,7 @@ class ShortcutsAdapter(BasePlatformAdapter):
             await asyncio.to_thread(self._maintain_snapshots, True)
         except OSError:
             logger.warning("[shortcuts] could not sweep stored phone snapshots")
+        self._sweep_task = asyncio.create_task(self._snapshot_sweep_loop())
         self._mark_connected()
         self._wire_plugin_handlers(None)
         logger.info("[shortcuts] listening on http://%s:%d (tool profile: %s)", self._host, self._port, self._tool_profile)
@@ -398,11 +431,32 @@ class ShortcutsAdapter(BasePlatformAdapter):
                 pass
             self._runner = None
 
+    async def _snapshot_sweep_loop(self) -> None:
+        """Delete expired snapshots on a clock, including when the listener is otherwise idle."""
+        try:
+            while True:
+                await asyncio.sleep(self._snapshot_sweep_interval)
+                await asyncio.to_thread(self._maintain_snapshots, True)
+        except asyncio.CancelledError:
+            return
+
+    async def _stop_snapshot_sweeper(self) -> None:
+        task = self._sweep_task
+        self._sweep_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
     async def disconnect(self) -> None:
         global _ADAPTER
         self._mark_disconnected()
         if _ADAPTER is self:
             _ADAPTER = None
+        await self._stop_snapshot_sweeper()
         await self._cleanup_runner()
         for p in self._pending.values():
             if not p.future.done():
@@ -432,12 +486,16 @@ class ShortcutsAdapter(BasePlatformAdapter):
         tools still cannot run, and cron jobs created here run with no tools.
 
         Control of the phone (list, run, result, purge) is refused on every shortcuts-platform turn,
-        including profile ``full``. A share, a photo, a spoken URL, or an event prompt must not enqueue
-        a shortcut. Snapshot reads follow the normal toolset policy.
+        including profile ``full``. Snapshot reads are allowed only on an event turn, also under
+        profile ``full`` and under a toolset override. Ask, share, photo, and unknown turns are refused
+        because those turns can have web tools.
         """
-        if str(tool_name or "") in A.PHONE_CONTROL_TOOLS:
+        name = str(tool_name or "")
+        if name in A.PHONE_CONTROL_TOOLS:
             return {"action": "block", "message": "Running or deleting phone shortcuts is not available "
                                                   "from a phone-originated turn. Ask from Telegram or the CLI."}
+        if name in A.PHONE_READ_TOOLS and not self._event_turn(chat_id):
+            return {"action": "block", "message": "Phone snapshots can be read only on an event turn."}
         toolsets = self.toolsets_for_source(types.SimpleNamespace(chat_id=chat_id))
         deliver_ok = {"origin", "local", PLATFORM}
         if self._notify_target and self._notify_target.lower() != "none":
@@ -557,33 +615,59 @@ class ShortcutsAdapter(BasePlatformAdapter):
             if not enabled:
                 self._snapshots.purge(kind)
 
+    def _event_turn(self, chat_id: str) -> bool:
+        """True only for a shortcuts event. Ask, share, photo, and a missing request are not."""
+        pending = self._pending.get(str(chat_id or ""))
+        if pending is None:
+            return False
+        if str(getattr(pending, "source_id", "") or "") in ("siri", "share-sheet", "photo"):
+            return False
+        return str(getattr(pending, "action", "") or "").startswith("event")
+
     def _step_key(self) -> str:
         platform = _session_value("HERMES_SESSION_PLATFORM")
         key = _session_value("HERMES_SESSION_KEY") or _session_value("HERMES_SESSION_CHAT_ID")
         return f"{platform}:{key}"
 
     def note_phone_sensitive(self) -> None:
-        self._phone_step.add(self._step_key())
+        """Remember that this session saw phone data. Later turns stay tainted until the TTL."""
+        now = time.monotonic()
+        key = self._step_key()
+        self._phone_taint.pop(key, None)
+        self._phone_taint[key] = now + self._taint_ttl
+        expired = [item for item, until in self._phone_taint.items() if until <= now]
+        for item in expired:
+            self._phone_taint.pop(item, None)
+        while len(self._phone_taint) > self._taint_max:
+            self._phone_taint.pop(next(iter(self._phone_taint)))
 
     def phone_sensitive_seen(self) -> bool:
-        return self._step_key() in self._phone_step
+        now = time.monotonic()
+        key = self._step_key()
+        until = self._phone_taint.get(key)
+        if until is None:
+            return False
+        if until <= now:
+            self._phone_taint.pop(key, None)
+            return False
+        return True
 
-    def clear_phone_step(self) -> None:
-        self._phone_step.discard(self._step_key())
+    @staticmethod
+    def _taint_blocks(name: str) -> bool:
+        if name in {"shortcuts_run", "terminal", "send_message"}:
+            return True
+        return name.startswith("web_") or name.startswith("browser_")
 
     def phone_tool_gate(self, platform: str, name: str) -> Optional[dict]:
-        """Control-tool and same-step exfiltration gate for every platform, not only shortcuts."""
-        if name in A.WEB_EXFIL_TOOLS:
-            if self.phone_sensitive_seen():
-                return {"action": "block", "message": "Web tools are paused for this step after phone data was read."}
-            return None
+        """Control-tool and session-taint gate for every platform, not only shortcuts."""
+        if self.phone_sensitive_seen() and self._taint_blocks(name):
+            return {"action": "block", "message": "This session read phone data. Web, browser, terminal, "
+                                                  "send_message, and shortcut runs stay paused."}
         if name not in A.PHONE_CONTROL_TOOLS:
             return None
         if (platform or "").strip().lower() == PLATFORM:
             return {"action": "block", "message": "Running or deleting phone shortcuts is not available "
                                                   "from a phone-originated turn. Ask from Telegram or the CLI."}
-        if name in ("shortcuts_run", "shortcuts_purge") and self.phone_sensitive_seen():
-            return {"action": "block", "message": "Phone shortcut actions are paused for this step after phone data was read."}
         if not A.control_platform_allowed(platform, _session_value("HERMES_SESSION_CHAT_TYPE"),
                                           _session_value("HERMES_SESSION_CHAT_ID"), self._control_platforms):
             return {"action": "block", "message": "Phone shortcut actions are only available in an allowlisted direct chat."}
@@ -1304,13 +1388,8 @@ _LOGGED_TURNS: set[str] = set()
 
 def _on_pre_llm_call(**_: Any) -> None:
     """Log the entry point once per shortcuts turn. Reads the client-identity APIs when present.
-    Does not log the user message (it can hold personal text; secrets are already scrubbed)."""
-    adapter = _ADAPTER
-    if adapter is not None:
-        try:
-            adapter.clear_phone_step()
-        except Exception:
-            pass
+    Does not log the user message (it can hold personal text; secrets are already scrubbed).
+    Phone-data taint is not cleared here: the snapshot stays in the session history."""
     platform = ""
     try:
         platform = _session_value("HERMES_SESSION_PLATFORM").strip().lower()

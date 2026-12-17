@@ -219,7 +219,7 @@ config_schema:
     type: str
     default: "telegram,cli"
     label: Control platforms
-    description: "Platforms that may queue or purge phone shortcuts, comma-separated. Default telegram,cli. Group chats are refused. An explicit empty value allows none."
+    description: "Platforms that may queue or purge phone shortcuts, comma-separated. Unset uses telegram,cli. An explicit empty value or none allows no platform. Group chats are refused."
   action_ttl_sec:
     type: int
     default: 900

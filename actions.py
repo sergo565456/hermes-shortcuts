@@ -266,13 +266,21 @@ _CONTROL_DM_TYPES = frozenset({"dm", "private", "direct"})
 
 
 def parse_control_platforms(raw) -> list[str]:
-    """Platforms that may call phone control tools. Missing means telegram and cli. An explicit
-    empty or garbage value means none (fail closed)."""
-    if raw is None or raw == "":
+    """Platforms that may call phone control tools.
+
+    ``None`` (unset) is telegram and cli. An explicit ``""``, ``"none"``, or empty list allows
+    no platform. Any other garbage value also allows none.
+    """
+    if raw is None:
         return list(DEFAULT_CONTROL_PLATFORMS)
     if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("", "none"):
+            return []
         parts = [p.strip().lower() for p in raw.split(",")]
     elif isinstance(raw, list):
+        if len(raw) == 0:
+            return []
         parts = [str(p).strip().lower() for p in raw]
     else:
         return []

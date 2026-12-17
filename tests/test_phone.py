@@ -6,6 +6,7 @@ import pathlib
 import stat
 import sys
 import threading
+import time
 import types
 import urllib.parse
 
@@ -360,10 +361,28 @@ def test_phone_tools_blocked_on_phone_turns_including_full_profile(tmp_path):
     async def full(ad, ok, s, u):
         C.SESSION_ENV["HERMES_SESSION_PLATFORM"] = "shortcuts"
         C.SESSION_ENV["HERMES_SESSION_CHAT_ID"] = "sc-full"
+        loop = asyncio.get_running_loop()
         assert AD._on_pre_tool_call("terminal", {}) is None
         assert AD._on_pre_tool_call("shortcuts_run", {"name": "movie-night"})["action"] == "block"
+        assert AD._on_pre_tool_call("shortcuts_read_health", {})["action"] == "block"
+        ad._pending["sc-ask"] = AD._Pending(action="ask", notify=False, future=loop.create_future(), source_id="siri")
+        C.SESSION_ENV["HERMES_SESSION_CHAT_ID"] = "sc-ask"
+        assert AD._on_pre_tool_call("shortcuts_read_health", {})["action"] == "block"
+        ad._pending["sc-photo"] = AD._Pending(action="auto", notify=False, future=loop.create_future(), source_id="photo")
+        C.SESSION_ENV["HERMES_SESSION_CHAT_ID"] = "sc-photo"
+        assert AD._on_pre_tool_call("shortcuts_read_location", {})["action"] == "block"
+        ad._pending["sc-share"] = AD._Pending(action="summarize", notify=False, future=loop.create_future(), source_id="share-sheet")
+        C.SESSION_ENV["HERMES_SESSION_CHAT_ID"] = "sc-share"
+        assert AD._on_pre_tool_call("shortcuts_read_calendar", {})["action"] == "block"
+        ad._pending["sc-ev"] = AD._Pending(action="event:alarm_off", notify=False, future=loop.create_future(), source_id="event")
+        C.SESSION_ENV["HERMES_SESSION_CHAT_ID"] = "sc-ev"
         assert AD._on_pre_tool_call("shortcuts_read_health", {}) is None
         assert AD._on_pre_tool_call("web_extract", {"url": "https://example.com"})["action"] == "block"
+        assert AD._on_pre_tool_call("terminal", {})["action"] == "block"
+        assert AD._on_pre_tool_call("send_message", {})["action"] == "block"
+        assert AD._on_pre_tool_call("browser_navigate", {})["action"] == "block"
+        AD._on_pre_llm_call()
+        assert AD._on_pre_tool_call("web_search", {"query": "x"})["action"] == "block"
 
     try:
         _go(fn, tmp_path)
@@ -630,11 +649,22 @@ def test_control_tools_are_limited_to_direct_chats(tmp_path):
         C.SESSION_ENV.update({"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_TYPE": "dm",
                               "HERMES_SESSION_CHAT_ID": "42"})
         assert hook("shortcuts_run", {"name": "movie-night"}) is None
+        assert hook("terminal", {}) is None
+        assert hook("send_message", {}) is None
+        assert hook("web_search", {"query": "weather"}) is None
         assert hook("shortcuts_read_health", {}) is None
         assert hook("shortcuts_run", {"name": "movie-night"})["action"] == "block"
         assert hook("web_extract", {"url": "https://example.com"})["action"] == "block"
+        assert hook("terminal", {})["action"] == "block"
+        assert hook("send_message", {})["action"] == "block"
+        assert hook("browser_click", {})["action"] == "block"
+        assert hook("shortcuts_list", {}) is None
         AD._on_pre_llm_call()
+        assert hook("shortcuts_run", {"name": "movie-night"})["action"] == "block"
+        assert hook("web_search", {"query": "weather"})["action"] == "block"
+        C.SESSION_ENV["HERMES_SESSION_CHAT_ID"] = "99"
         assert hook("shortcuts_run", {"name": "movie-night"}) is None
+        assert hook("terminal", {}) is None
         assert hook("web_search", {"query": "weather"}) is None
         C.SESSION_ENV.update({"HERMES_SESSION_PLATFORM": "cli", "HERMES_SESSION_CHAT_TYPE": "",
                               "HERMES_SESSION_CHAT_ID": ""})
@@ -643,3 +673,85 @@ def test_control_tools_are_limited_to_direct_chats(tmp_path):
         _go(fn, tmp_path, extra={})
     finally:
         C.SESSION_ENV.clear()
+
+
+def test_parse_control_platforms_distinguishes_unset_from_empty():
+    assert A.parse_control_platforms(None) == ["telegram", "cli"]
+    assert A.parse_control_platforms("") == []
+    assert A.parse_control_platforms("none") == []
+    assert A.parse_control_platforms([]) == []
+    assert A.parse_control_platforms("telegram") == ["telegram"]
+
+
+def test_explicit_empty_control_platforms_allow_no_chat(tmp_path):
+    async def fn(ad, ok, s, u):
+        assert ad._control_platforms == set()
+        C.SESSION_ENV.update({"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_TYPE": "dm",
+                              "HERMES_SESSION_CHAT_ID": "42"})
+        assert AD._on_pre_tool_call("shortcuts_run", {"name": "x"})["action"] == "block"
+        assert AD._on_pre_tool_call("web_search", {"query": "x"}) is None
+    try:
+        _go(fn, tmp_path, extra={"control_platforms": ""})
+    finally:
+        C.SESSION_ENV.clear()
+
+
+def test_confirm_true_result_requires_confirmed_unless_human_claimed(tmp_path):
+    async def fn(ad, ok, s, u):
+        view = ad.phone_run({"name": "movie-night", "params": {"scene": "dim"}})
+        sig = ad._actions.get(view["id"])["sig"]
+        denied = await s.post(u + "/v1/result", headers=H, json={"id": view["id"], "sig": sig, "ok": True, "output": "ran"})
+        assert denied.status == 409
+        accepted = await s.post(u + "/v1/result", headers=H, json={
+            "id": view["id"], "sig": sig, "ok": True, "output": "ran", "confirmed": True})
+        assert accepted.status == 200 and (await accepted.json())["action"]["output"] == "ran"
+        second = ad.phone_run({"name": "movie-night", "params": {"scene": "off"}})
+        listed = await s.get(u + "/v1/pending?confirmed=1&claim=1", headers=H)
+        row = (await listed.json())["actions"][0]
+        assert row["id"] == second["id"]
+        claimed = await s.post(u + "/v1/result", headers=H, json={"id": row["id"], "sig": row["sig"], "output": "tapped"})
+        assert claimed.status == 200
+    allow = [{"name": "Movie Night", "id": "movie-night", "params": ALLOW[0]["params"]}]
+    _go(fn, tmp_path, extra={"shortcut_allowlist": allow, "action_ttl_sec": 60})
+
+
+def test_sweep_skips_fresh_temp_files_and_purge_does_not(tmp_path):
+    store = P.SnapshotStore(tmp_path / "data", ttl_sec=3600, max_items=5)
+    store.put("health", {"steps": 1}, redact=lambda s: s)
+    fresh = tmp_path / "data" / ".snapshots_health.json.inflight"
+    old = tmp_path / "data" / ".snapshots_health.json.stale"
+    fresh.write_text("partial", encoding="utf-8")
+    old.write_text("stale", encoding="utf-8")
+    os.utime(old, (time.time() - 120, time.time() - 120))
+    store.sweep_expired()
+    assert fresh.exists() and not old.exists()
+    assert (tmp_path / "data" / "snapshots_health.json").exists()
+    store.purge("health")
+    assert not fresh.exists()
+
+
+def test_background_sweep_removes_expired_snapshots_without_traffic(tmp_path):
+    async def fn(ad, ok, s, u):
+        assert ad._sweep_task is not None and not ad._sweep_task.done()
+        stamp = {"t": 1_700_000_000.0}
+        ad._now = lambda: stamp["t"]
+        ad._ingest_enabled["health"] = True
+        ad._snapshots.put("health", {"steps": 9}, redact=lambda s: s)
+        path = tmp_path / "snapshots_health.json"
+        assert path.exists()
+        stamp["t"] += 48 * 3600
+        ad._snapshot_sweep_interval = 0.05
+        ad._sweep_task.cancel()
+        try:
+            await ad._sweep_task
+        except asyncio.CancelledError:
+            pass
+        ad._sweep_task = asyncio.create_task(ad._snapshot_sweep_loop())
+        removed = False
+        for _ in range(30):
+            if not path.exists():
+                removed = True
+                break
+            await asyncio.sleep(0.05)
+        assert removed
+    _go(fn, tmp_path, extra={})
