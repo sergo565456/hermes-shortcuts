@@ -97,9 +97,12 @@ def normalize_url(raw: str, allow_http: bool = False) -> str:
     host = u.hostname.lower()
     netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
     path = u.path.rstrip("/")
-    for suffix in ("/v1/ask", "/v1/share", "/v1/event", "/health"):
+    for suffix in ("/v1/health_upload", "/v1/calendar_upload", "/v1/location_report",
+                   "/v1/pending", "/v1/result", "/v1/purge",
+                   "/v1/ask", "/v1/share", "/v1/event", "/health"):
         if path.endswith(suffix):
             path = path[: -len(suffix)]
+            break
     return f"{u.scheme}://{netloc}{path}"
 
 
