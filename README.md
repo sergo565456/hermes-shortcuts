@@ -29,6 +29,11 @@ endpoint that your phone can call:
 
 Then say *"Hey Siri, Ask Hermes"*, or share a link and choose **Hermes**.
 
+### What's new in 0.3.1
+
+* The phone bridge stores its action queue and snapshots, and purges disabled feeds, in the active Hermes profile by default. Explicit data-directory overrides still work.
+* Push and post-read pause disclosures are more detailed. See [Security and disclosure](#security-and-disclosure).
+
 ### What's new in 0.3.0
 
 v0.2 is unchanged: `/v1/ask`, `/v1/share`, `/v1/event`, and `/health` behave as before, and a config that only sets `SHORTCUTS_TOKEN` still only does that.
@@ -194,7 +199,7 @@ All values are read through `agent.secret_scope.get_secret` when they live in th
 | `SHORTCUTS_LOCATION_INGEST` | `false` | Accept `POST /v1/location_report` |
 | `SHORTCUTS_SNAPSHOT_TTL_HOURS` | `24` | How long snapshots are kept (1–168) |
 | `SHORTCUTS_SNAPSHOT_MAX_ITEMS` | `20` | Max snapshots stored per kind (1–100) |
-| `SHORTCUTS_DATA_DIR` | `~/.hermes/plugin-data/hermes-shortcuts` | Action queue and snapshots. Directory `0700`, files `0600` |
+| `SHORTCUTS_DATA_DIR` | `<active Hermes profile>/plugin-data/hermes-shortcuts` | Action queue and snapshots. The default is `get_hermes_home()/plugin-data/hermes-shortcuts` (which is `~/.hermes/plugin-data/hermes-shortcuts` for the default profile). An explicit directory overrides it. Directory `0700`, files `0600` |
 
 Custom event prompts (`config.yaml`):
 
@@ -390,6 +395,14 @@ Turn the flag on, restart the gateway, then post JSON. Field names are letters, 
 **Location** (`SHORTCUTS_LOCATION_INGEST=true`, `POST /v1/location_report`). **Get Current Location**, then post `{"latitude": …, "longitude": …, "accuracy_m": …, "place": "Home"}`. Latitude must be −90…90 and longitude −180…180. Leave this off unless you want those coordinates on the Hermes machine. They are not forwarded to Telegram by themselves; Hermes sees them only when a read tool runs.
 
 A morning `alarm_off` event can call `shortcuts_phone_summary`. Ask Hermes (Siri), the Share Sheet, and a photo turn cannot, even with `SHORTCUTS_TOOL_PROFILE=full`. Ask from Telegram or the CLI, where you can read the fenced snapshot and where shortcut runs are allowed in a direct chat. If ingest is off, the tool says so and the reply should not invent the numbers. You can replace the built-in event prompt under `gateway.platforms.shortcuts.extra.events`.
+
+By default, actions and snapshots are stored in `<active Hermes profile>/plugin-data/hermes-shortcuts`.
+
+**Upgrading from 0.3.0:** version 0.3.1 does not automatically move data from the old shared
+`~/.hermes/plugin-data/hermes-shortcuts`. If the new directory differs, that old data is neither read nor deleted by the plugin. For the default profile the location is unchanged. For a named profile,
+stop the gateway and move only that profile's old data into its new directory if you still need it, or delete the old
+data manually. Setting `SHORTCUTS_DATA_DIR` to the old directory keeps using it, including sharing it with any other
+profile pointed there.
 
 Snapshots are swept when the gateway starts and on a one-minute timer after that, including when no request arrives. Expired rows are deleted from disk. Turning an ingest flag off deletes that kind's file on the next sweep. A sweep leaves a temp file that was touched in the last minute; `purge` removes temp files immediately. A directory the plugin creates is mode `0700`. An existing directory, including your home directory, is not chmodded; pointing `SHORTCUTS_DATA_DIR` at your home directory stores files in a `hermes-shortcuts` subfolder. Files are mode `0600`.
 
@@ -641,6 +654,18 @@ Allowlisted actions and snapshot uploads for Tasker and MacroDroid are in [Phone
   when `SHORTCUTS_PUSH_TARGET` is set, that platform's adapter sends the tap-to-run text, and when `SHORTCUTS_PUSH_URL`
   is set the plugin POSTs the deep link to that URL (public https, or loopback http) with `SHORTCUTS_PUSH_BEARER` if you
   set one. Redirects are not followed. The shortcuts bearer token is not included.
+* **What the optional push sends:** Push is off unless `SHORTCUTS_PUSH_TARGET` (`push_target`) or `SHORTCUTS_PUSH_URL` (`push_url`) is set.
+  When a new action is queued, the platform target's home channel receives redacted text (at most 1,500 characters)
+  with the shortcut name (up to 80 characters) and its tap-to-run deep link, plus metadata: the title "Run shortcut",
+  the shortcut name, and the kind `delivery`. If no usable platform target is set or platform delivery fails, the
+  plugin POSTs JSON to the configured webhook (public HTTPS, or loopback HTTP) with `title`, `subtitle`, `body`,
+  `deep_link`, `callback_link`, `action_id`, and `name`. Default deep links and callback links contain the action id,
+  its HMAC signature, and the shortcut parameters; if that encoded JSON is longer than 500 characters, the parameters
+  are left out of the link. A custom `deep_link` from the allowlist is sent as configured. The separate webhook
+  `deep_link` and `callback_link` fields are sent in full. Treat those parameters as visible to the push service.
+  If `SHORTCUTS_PUSH_BEARER` is set, the webhook gets it in its `Authorization` header; it is sent nowhere else by this
+  plugin. Redirects are not followed. Pushes do not include the shortcuts bearer token or a separate copy of stored
+  health, calendar, or location snapshots or shortcut results.
 * **Phone actions (v0.3):** Hermes can queue only shortcuts on the allowlist, and only with parameters that match that
   entry's schema. The name that runs is the name you configured, not a string the model invented. Each action has a
   random id and an HMAC over the current `SHORTCUTS_TOKEN`; rotating the token invalidates actions that are still
@@ -652,11 +677,19 @@ Allowlisted actions and snapshot uploads for Tasker and MacroDroid are in [Phone
   turn cannot call them, including when `SHORTCUTS_TOOL_PROFILE=full`. Only an event turn can read snapshots, under
   every tool profile. Ask, share, and photo turns cannot. After a phone read or a shortcut result, that session keeps
   web tools, browser tools, `terminal`, `send_message`, and `shortcuts_run` paused, including on later turns. A session
-  that never read phone data is unchanged. Shortcut output and snapshot text are wrapped as untrusted `SHARED_CONTENT`.
+  that never read phone data is unchanged. This pause starts when an allowed call to `shortcuts_read_health`, `shortcuts_read_calendar`,
+  `shortcuts_read_location`, or `shortcuts_phone_summary` is gated, or when `shortcuts_result` is called.
+  It lasts **6 hours from the most recent such call** in that session (fixed; not configurable). It applies to the
+  current and later turns of the same platform and session (identified by the session key, or the chat id if there is
+  no session key), and blocks only tools named `web_*`, `browser_*`, `terminal`, `send_message`, and `shortcuts_run`.
+  Other sessions are not affected by this pause. The plugin's normal forwarding of replies to the home channel is
+  separate and is not paused. Purging or expiring snapshots does not end the pause. The pause is stored only in the
+  adapter's memory: it ends when the adapter is recreated or the gateway restarts, and only the 256 most recently
+  marked sessions are retained. The read data can remain in session history after the pause ends. Shortcut output and snapshot text are wrapped as untrusted `SHARED_CONTENT`.
   `confirm: true` is honored by your automation: the token cannot tell a poller from you, and `/v1/result` also requires
   `confirmed: true` unless the row was claimed with `?confirmed=1`.
 * **Phone snapshots (v0.3):** health, calendar, and location uploads are off until you set the matching flag. They are
-  stored under `SHORTCUTS_DATA_DIR` (default `~/.hermes/plugin-data/hermes-shortcuts`). A directory the plugin creates
+  stored under `SHORTCUTS_DATA_DIR` (default `<active Hermes profile>/plugin-data/hermes-shortcuts`, from `get_hermes_home()`; for a named profile this is normally `~/.hermes/profiles/<profile>/plugin-data/hermes-shortcuts`). An explicit directory set through `SHORTCUTS_DATA_DIR`, the plugin's `data_dir` setting, or the platform's `extra.data_dir` overrides the default. The same directory holds the action queue and all health, calendar, and location snapshots, and is where disabled feeds are purged. The adapter binds this directory when it starts, so its background sweeps stay in that profile. A directory the plugin creates
   is mode `0700`; an existing directory is left alone, and a home or `/` path is stored in a `hermes-shortcuts`
   subfolder. Files are mode `0600`. Rows are kept for `SHORTCUTS_SNAPSHOT_TTL_HOURS` (default 24, max 168) and at most
   `SHORTCUTS_SNAPSHOT_MAX_ITEMS` per kind. The gateway deletes expired rows on startup and about once a minute, and it

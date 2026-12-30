@@ -1,6 +1,7 @@
 """Allowlisted phone actions and opt-in health, calendar, and location snapshots.
 
-Nothing in this module imports Hermes, opens a socket, or reads the environment.
+This module only asks Hermes for the active profile's home when resolving the default
+data directory. It opens no socket and reads no environment variables.
 The adapter passes the clock, the redact function, the bearer token (only as an
 HMAC key, never stored), and the allowlist it already parsed.
 
@@ -33,7 +34,7 @@ from . import actions as A
 
 logger = logging.getLogger(__name__)
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 DISPATCHER_NAME = "Hermes Run Action"
 KINDS = ("health", "calendar", "location")
 TERMINAL = frozenset({"done", "failed", "expired", "cancelled"})
@@ -71,7 +72,10 @@ def resolve_data_dir(raw: str) -> Path:
     chmod or fill that root."""
     text = (raw or "").strip()
     if not text:
-        return Path.home() / ".hermes" / "plugin-data" / "hermes-shortcuts"
+        # Lazy so the explicit override never depends on the active profile.
+        # No fallback: failing to resolve the profile must not use shared data.
+        from hermes_constants import get_hermes_home
+        return Path(get_hermes_home()) / "plugin-data" / "hermes-shortcuts"
     path = Path(text).expanduser()
     try:
         resolved = path.resolve() if path.exists() else path

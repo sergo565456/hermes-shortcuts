@@ -1,4 +1,5 @@
 """Load the plugin as a package with minimal stand-ins for the Hermes modules it imports."""
+import contextvars
 import importlib.util
 import pathlib
 import sys
@@ -6,10 +7,18 @@ import tempfile
 import types
 import uuid
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SECRETS: dict = {}
 SESSION_ENV: dict = {}
 CACHE = pathlib.Path(tempfile.mkdtemp(prefix="hs-cache-"))
+HERMES_HOME = pathlib.Path(tempfile.mkdtemp(prefix="hs-hermes-"))
+PROFILE_HOME: contextvars.ContextVar = contextvars.ContextVar("hs_test_profile_home", default=None)
+
+
+def get_hermes_home():
+    return pathlib.Path(PROFILE_HOME.get() or HERMES_HOME)
 
 
 def _install_stubs():
@@ -23,6 +32,9 @@ def _install_stubs():
     shared = types.ModuleType("gateway.platforms._shared")
     agent = types.ModuleType("agent"); agent.__path__ = []
     scope = types.ModuleType("agent.secret_scope")
+    constants = types.ModuleType("hermes_constants")
+    constants.get_hermes_home = get_hermes_home
+    sys.modules["hermes_constants"] = constants
     sctx = types.ModuleType("gateway.session_context")
     sctx.get_session_env = lambda name, default="": SESSION_ENV.get(name, default)
 
@@ -110,3 +122,24 @@ def load_plugin():
     sys.modules["hermes_shortcuts"] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+@pytest.fixture
+def profiles(tmp_path, monkeypatch):
+    """Separate OS home and context-local Hermes profiles."""
+    os_home = tmp_path / "os-home"
+    os_home.mkdir()
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: os_home))
+    monkeypatch.setattr(sys.modules["hermes_shortcuts.adapter"], "_CTX", None)
+    monkeypatch.setattr(sys.modules["hermes_shortcuts.adapter"], "_ADAPTER", None)
+    saved = dict(SECRETS)
+    SECRETS.clear()
+    from test_security import GOOD
+    SECRETS.update({"SHORTCUTS_TOKEN": GOOD})
+    token = PROFILE_HOME.set(tmp_path / "profiles" / "alice")
+    try:
+        yield os_home
+    finally:
+        PROFILE_HOME.reset(token)
+        SECRETS.clear()
+        SECRETS.update(saved)
