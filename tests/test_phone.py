@@ -60,13 +60,13 @@ def _go(fn, tmp_path, extra=None, **env):
                              SHORTCUTS_DATA_DIR=str(tmp_path), **env))
 
 
-def test_version_is_0_3_0():
+def test_version_is_0_3_1():
     root = __import__("pathlib").Path(__file__).resolve().parents[1]
-    assert "version: 0.3.0" in (root / "plugin.yaml").read_text(encoding="utf-8")
+    assert "version: 0.3.1" in (root / "plugin.yaml").read_text(encoding="utf-8")
     catalog = (root / "plugin-catalog" / "hermes-shortcuts.yaml").read_text(encoding="utf-8")
-    assert 'version: "0.3.0"' in catalog
+    assert 'version: "0.3.1"' in catalog
     assert "shortcuts_run" in catalog
-    assert PKG.__version__ == "0.3.0" == P.VERSION
+    assert PKG.__version__ == "0.3.1" == P.VERSION
     assert "phone_bridge_read" not in A.toolsets_for_action("ask")
     assert "web" in A.toolsets_for_action("ask")
     assert "phone_bridge_read" in A.toolsets_for_action("event:alarm_off")

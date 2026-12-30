@@ -1,7 +1,7 @@
 name: hermes-shortcuts
 label: Hermes Shortcuts
 kind: platform
-version: 0.3.0
+version: 0.3.1
 description: >
   Token-authenticated HTTP entry for iOS Shortcuts / Android HTTP Shortcuts:
   Share Sheet (links, text, PDFs, screenshots, photos) with action presets,
@@ -133,7 +133,7 @@ optional_env:
     prompt: "Max snapshots per kind"
     password: false
   - name: SHORTCUTS_DATA_DIR
-    description: "Directory for the action queue and snapshots. Default: ~/.hermes/plugin-data/hermes-shortcuts"
+    description: "Directory for the action queue and snapshots. Default: <active Hermes profile>/plugin-data/hermes-shortcuts, i.e. get_hermes_home()/plugin-data/hermes-shortcuts. An explicit directory overrides this default."
     prompt: "Phone data directory (optional)"
     password: false
 
@@ -269,4 +269,4 @@ config_schema:
     type: str
     default: ""
     label: Phone data directory
-    description: "Where the action queue and snapshots are stored. Empty uses ~/.hermes/plugin-data/hermes-shortcuts (directory 0700, files 0600)."
+    description: "Where the action queue and snapshots are stored. Empty uses <active Hermes profile>/plugin-data/hermes-shortcuts (get_hermes_home()/plugin-data/hermes-shortcuts). Set a directory to override it (directory 0700, files 0600)."
